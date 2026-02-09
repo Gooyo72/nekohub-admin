@@ -1,6 +1,7 @@
 export interface ChatMessage {
   from: string; // Name of the sender (e.g., 'me', 'John', 'Sarah', etc.)
   text: string;
+  imageUrl?: string;
 }
 
 export interface Episode {

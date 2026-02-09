@@ -6,6 +6,8 @@ import { CreateEpisodeInput, ChatMessage } from '@/types/episode';
 import { Series } from '@/types/series';
 import { createEpisode, getEpisodesBySeriesId } from '@/services/episodeService';
 import { getSeriesById } from '@/services/seriesService';
+import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
+import { storage } from '@/lib/firebase';
 
 export default function CreateEpisodePage({ params }: { params: Promise<{ id: string }> }) {
   const { id: seriesId } = use(params);
@@ -25,8 +27,9 @@ export default function CreateEpisodePage({ params }: { params: Promise<{ id: st
     thumbnail: '',
     isPublished: false,
   });
-  const [chatInput, setChatInput] = useState({ from: 'me', text: '' });
+  const [chatInput, setChatInput] = useState({ from: 'me', text: '', imageUrl: '' });
   const [participantInput, setParticipantInput] = useState('');
+  const [uploadingIndex, setUploadingIndex] = useState<number | 'new' | null>(null);
 
   useEffect(() => {
     loadSeriesData();
@@ -85,17 +88,14 @@ export default function CreateEpisodePage({ params }: { params: Promise<{ id: st
   };
 
   const handleAddChatMessage = () => {
-    if (!chatInput.text.trim()) return;
-    if (!chatInput.from.trim()) {
-      alert('Please select or enter a participant name');
-      return;
-    }
+    const hasContent = chatInput.text.trim() || chatInput.imageUrl.trim();
+    if (!hasContent) return;
 
     setFormData({
       ...formData,
       chatMessages: [...formData.chatMessages, { ...chatInput }],
     });
-    setChatInput({ from: chatInput.from, text: '' });
+    setChatInput({ from: chatInput.from, text: '', imageUrl: '' });
   };
 
   const handleRemoveChatMessage = (index: number) => {
@@ -103,6 +103,51 @@ export default function CreateEpisodePage({ params }: { params: Promise<{ id: st
       ...formData,
       chatMessages: formData.chatMessages.filter((_, i) => i !== index),
     });
+  };
+
+  const handleUpdateChatMessage = (index: number, nextMessage: ChatMessage) => {
+    setFormData({
+      ...formData,
+      chatMessages: formData.chatMessages.map((msg, i) => (i === index ? nextMessage : msg)),
+    });
+  };
+
+  const uploadChatImage = async (file: File) => {
+    const fileRef = ref(storage, `chat-images/${seriesId}/${Date.now()}-${file.name}`);
+    await uploadBytes(fileRef, file);
+    return getDownloadURL(fileRef);
+  };
+
+  const handleUploadForMessage = async (index: number, file: File | null) => {
+    if (!file) return;
+    try {
+      setUploadingIndex(index);
+      const url = await uploadChatImage(file);
+      setFormData((prev) => {
+        const nextMessages = [...prev.chatMessages];
+        nextMessages[index] = { ...nextMessages[index], imageUrl: url };
+        return { ...prev, chatMessages: nextMessages };
+      });
+    } catch (error) {
+      console.error('Error uploading image:', error);
+      alert('Failed to upload image');
+    } finally {
+      setUploadingIndex(null);
+    }
+  };
+
+  const handleUploadForNewMessage = async (file: File | null) => {
+    if (!file) return;
+    try {
+      setUploadingIndex('new');
+      const url = await uploadChatImage(file);
+      setChatInput((prev) => ({ ...prev, imageUrl: url }));
+    } catch (error) {
+      console.error('Error uploading image:', error);
+      alert('Failed to upload image');
+    } finally {
+      setUploadingIndex(null);
+    }
   };
 
   const handleAddParticipant = () => {
@@ -164,7 +209,13 @@ export default function CreateEpisodePage({ params }: { params: Promise<{ id: st
               <input
                 type="number"
                 value={formData.episodeNumber}
-                onChange={(e) => setFormData({ ...formData, episodeNumber: parseInt(e.target.value) })}
+                onChange={(e) => {
+                  const nextValue = e.currentTarget.valueAsNumber;
+                  setFormData((prev) => ({
+                    ...prev,
+                    episodeNumber: Number.isNaN(nextValue) ? prev.episodeNumber : nextValue,
+                  }));
+                }}
                 className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-gray-900"
                 min="1"
                 required
@@ -275,28 +326,104 @@ export default function CreateEpisodePage({ params }: { params: Promise<{ id: st
                   Chat Messages <span className="text-red-500">*</span>
                 </label>
                 <div className="space-y-3 mb-3">
-                  {formData.chatMessages.map((msg, index) => (
-                    <div
-                      key={index}
-                      className={`p-3 rounded-lg flex justify-between items-start gap-3 ${
-                        msg.from.toLowerCase() === 'me' ? 'bg-blue-50 border border-blue-200' : 'bg-gray-50 border border-gray-200'
-                      }`}
-                    >
-                      <div className="flex-1">
-                        <div className="text-xs font-semibold text-gray-600 mb-1">
-                          {msg.from}
-                        </div>
-                        <div className="text-sm text-gray-900">{msg.text}</div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveChatMessage(index)}
-                        className="text-gray-400 hover:text-red-600 font-bold text-lg"
+                  {formData.chatMessages.map((msg, index) => {
+                    const normalizedFrom = msg.from.trim().toLowerCase();
+                    const isSystem = normalizedFrom === '';
+                    const isMe = normalizedFrom === 'me';
+
+                    return (
+                      <div
+                        key={index}
+                        className={`p-3 rounded-lg flex flex-col gap-3 ${
+                          isSystem
+                            ? 'bg-amber-50 border border-amber-200'
+                            : isMe
+                              ? 'bg-blue-50 border border-blue-200'
+                              : 'bg-gray-50 border border-gray-200'
+                        }`}
                       >
-                        ×
-                      </button>
-                    </div>
-                  ))}
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs font-semibold text-gray-600">From</div>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveChatMessage(index)}
+                          className="text-gray-400 hover:text-red-600 font-bold text-lg leading-none"
+                        >
+                          ×
+                        </button>
+                      </div>
+                      {formData.chatParticipants && formData.chatParticipants.length > 0 ? (
+                        <select
+                          value={msg.from}
+                          onChange={(e) =>
+                            handleUpdateChatMessage(index, { ...msg, from: e.target.value })
+                          }
+                          className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                        >
+                          <option value="">System</option>
+                          {!formData.chatParticipants.includes(msg.from) && (
+                            <option value={msg.from}>{msg.from}</option>
+                          )}
+                          {formData.chatParticipants.map((participant) => (
+                            <option key={participant} value={participant}>
+                              {participant}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          type="text"
+                          value={msg.from}
+                          onChange={(e) =>
+                            handleUpdateChatMessage(index, { ...msg, from: e.target.value })
+                          }
+                          className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                          placeholder="Sender (optional)"
+                        />
+                      )}
+                      <div className="text-xs font-semibold text-gray-600">Message</div>
+                      <textarea
+                        value={msg.text}
+                        onChange={(e) =>
+                          handleUpdateChatMessage(index, { ...msg, text: e.target.value })
+                        }
+                        rows={2}
+                        className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent resize-y"
+                        placeholder="Message text..."
+                      />
+                      <div className="text-xs font-semibold text-gray-600">Image URL (optional)</div>
+                      <input
+                        type="url"
+                        value={msg.imageUrl || ''}
+                        onChange={(e) =>
+                          handleUpdateChatMessage(index, { ...msg, imageUrl: e.target.value })
+                        }
+                        className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                        placeholder="https://example.com/image.jpg"
+                      />
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={(e) => handleUploadForMessage(index, e.target.files?.[0] || null)}
+                        className="text-sm text-gray-700"
+                      />
+                      {uploadingIndex === index ? (
+                        <div className="text-xs text-gray-500">Uploading image...</div>
+                      ) : null}
+                      {msg.imageUrl ? (
+                        <img
+                          src={msg.imageUrl}
+                          alt="Message attachment"
+                          className="h-32 rounded-lg object-cover border border-gray-200"
+                          onError={(e) => {
+                            e.currentTarget.src = '';
+                            e.currentTarget.alt = 'Invalid image URL';
+                          }}
+                        />
+                      ) : null}
+                      </div>
+                    );
+                  })}
                 </div>
                 <div className="flex gap-2">
                   {formData.chatParticipants && formData.chatParticipants.length > 0 ? (
@@ -305,6 +432,7 @@ export default function CreateEpisodePage({ params }: { params: Promise<{ id: st
                       onChange={(e) => setChatInput({ ...chatInput, from: e.target.value })}
                       className="w-40 px-4 py-3 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-gray-900"
                     >
+                      <option value="">System</option>
                       {formData.chatParticipants.map((participant) => (
                         <option key={participant} value={participant}>
                           {participant}
@@ -335,6 +463,24 @@ export default function CreateEpisodePage({ params }: { params: Promise<{ id: st
                   >
                     Add
                   </button>
+                </div>
+                <div>
+                  <input
+                    type="url"
+                    value={chatInput.imageUrl}
+                    onChange={(e) => setChatInput({ ...chatInput, imageUrl: e.target.value })}
+                    className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-gray-900"
+                    placeholder="Image URL (optional)"
+                  />
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={(e) => handleUploadForNewMessage(e.target.files?.[0] || null)}
+                    className="mt-2 text-sm text-gray-700"
+                  />
+                  {uploadingIndex === 'new' ? (
+                    <div className="text-xs text-gray-500 mt-1">Uploading image...</div>
+                  ) : null}
                 </div>
               </div>
             </div>

@@ -25,6 +25,7 @@ const convertToEpisode = (id: string, data: any): Episode => {
     contentType: data.contentType || 'text',
     contentText: data.contentText || '',
     chatMessages: data.chatMessages || [],
+    chatParticipants: data.chatParticipants || [],
     thumbnail: data.thumbnail || '',
     isPublished: data.isPublished || false,
     publishedAt: data.publishedAt?.toDate() || new Date(),
@@ -126,8 +127,8 @@ export const updateEpisode = async (input: UpdateEpisodeInput, seriesId: string)
     const { id, seriesId: _, ...updateData } = input;
     const docRef = doc(db, 'series', seriesId, 'episodes', id);
 
-    const updates: any = {
-      ...updateData,
+    const updates: Record<string, unknown> = {
+      ...Object.fromEntries(Object.entries(updateData).filter(([, value]) => value !== undefined)),
       updatedAt: Timestamp.now(),
     };
 

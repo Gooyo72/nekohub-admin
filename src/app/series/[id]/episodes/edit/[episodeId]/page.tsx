@@ -6,6 +6,8 @@ import { Episode, UpdateEpisodeInput, ChatMessage } from '@/types/episode';
 import { Series } from '@/types/series';
 import { getEpisodeById, updateEpisode } from '@/services/episodeService';
 import { getSeriesById } from '@/services/seriesService';
+import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
+import { storage } from '@/lib/firebase';
 
 export default function EditEpisodePage({
   params,
@@ -18,8 +20,9 @@ export default function EditEpisodePage({
   const [saving, setSaving] = useState(false);
   const [episode, setEpisode] = useState<Episode | null>(null);
   const [series, setSeries] = useState<Series | null>(null);
-  const [chatInput, setChatInput] = useState({ from: 'me', text: '' });
+  const [chatInput, setChatInput] = useState({ from: 'me', text: '', imageUrl: '' });
   const [participantInput, setParticipantInput] = useState('');
+  const [uploadingIndex, setUploadingIndex] = useState<number | 'new' | null>(null);
 
   useEffect(() => {
     loadData();
@@ -44,7 +47,7 @@ export default function EditEpisodePage({
 
       // Initialize chatInput with first participant if available
       if (episodeData.chatParticipants && episodeData.chatParticipants.length > 0) {
-        setChatInput({ from: episodeData.chatParticipants[0], text: '' });
+        setChatInput({ from: episodeData.chatParticipants[0], text: '', imageUrl: '' });
       }
     } catch (error) {
       console.error('Error loading data:', error);
@@ -84,6 +87,7 @@ export default function EditEpisodePage({
         contentType: episode.contentType,
         contentText: episode.contentText,
         chatMessages: episode.chatMessages,
+        chatParticipants: episode.chatParticipants ?? [],
         thumbnail: episode.thumbnail,
         isPublished: episode.isPublished,
       };
@@ -99,17 +103,14 @@ export default function EditEpisodePage({
   };
 
   const handleAddChatMessage = () => {
-    if (!episode || !chatInput.text.trim()) return;
-    if (!chatInput.from.trim()) {
-      alert('Please select or enter a participant name');
-      return;
-    }
+    const hasContent = chatInput.text.trim() || chatInput.imageUrl.trim();
+    if (!episode || !hasContent) return;
 
     setEpisode({
       ...episode,
       chatMessages: [...episode.chatMessages, { ...chatInput }],
     });
-    setChatInput({ from: chatInput.from, text: '' });
+    setChatInput({ from: chatInput.from, text: '', imageUrl: '' });
   };
 
   const handleRemoveChatMessage = (index: number) => {
@@ -118,6 +119,56 @@ export default function EditEpisodePage({
       ...episode,
       chatMessages: episode.chatMessages.filter((_, i) => i !== index),
     });
+  };
+
+  const handleUpdateChatMessage = (index: number, nextMessage: ChatMessage) => {
+    if (!episode) return;
+    setEpisode({
+      ...episode,
+      chatMessages: episode.chatMessages.map((msg, i) => (i === index ? nextMessage : msg)),
+    });
+  };
+
+  const uploadChatImage = async (file: File) => {
+    const fileRef = ref(
+      storage,
+      `chat-images/${seriesId}/${episodeId}/${Date.now()}-${file.name}`
+    );
+    await uploadBytes(fileRef, file);
+    return getDownloadURL(fileRef);
+  };
+
+  const handleUploadForMessage = async (index: number, file: File | null) => {
+    if (!file || !episode) return;
+    try {
+      setUploadingIndex(index);
+      const url = await uploadChatImage(file);
+      setEpisode((prev) => {
+        if (!prev) return prev;
+        const nextMessages = [...prev.chatMessages];
+        nextMessages[index] = { ...nextMessages[index], imageUrl: url };
+        return { ...prev, chatMessages: nextMessages };
+      });
+    } catch (error) {
+      console.error('Error uploading image:', error);
+      alert('Failed to upload image');
+    } finally {
+      setUploadingIndex(null);
+    }
+  };
+
+  const handleUploadForNewMessage = async (file: File | null) => {
+    if (!file) return;
+    try {
+      setUploadingIndex('new');
+      const url = await uploadChatImage(file);
+      setChatInput((prev) => ({ ...prev, imageUrl: url }));
+    } catch (error) {
+      console.error('Error uploading image:', error);
+      alert('Failed to upload image');
+    } finally {
+      setUploadingIndex(null);
+    }
   };
 
   const handleAddParticipant = () => {
@@ -186,9 +237,13 @@ export default function EditEpisodePage({
               <input
                 type="number"
                 value={episode.episodeNumber}
-                onChange={(e) =>
-                  setEpisode({ ...episode, episodeNumber: parseInt(e.target.value) })
-                }
+                onChange={(e) => {
+                  const nextValue = e.currentTarget.valueAsNumber;
+                  setEpisode({
+                    ...episode,
+                    episodeNumber: Number.isNaN(nextValue) ? episode.episodeNumber : nextValue,
+                  });
+                }}
                 className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-gray-900"
                 min="1"
                 required
@@ -255,28 +310,104 @@ export default function EditEpisodePage({
                 Chat Messages <span className="text-red-500">*</span>
               </label>
               <div className="space-y-3 mb-3">
-                {episode.chatMessages.map((msg, index) => (
-                  <div
-                    key={index}
-                    className={`p-3 rounded-lg flex justify-between items-start gap-3 ${
-                      msg.from.toLowerCase() === 'me' ? 'bg-blue-50 border border-blue-200' : 'bg-gray-50 border border-gray-200'
-                    }`}
-                  >
-                    <div className="flex-1">
-                      <div className="text-xs font-semibold text-gray-600 mb-1">
-                        {msg.from}
-                      </div>
-                      <div className="text-sm text-gray-900">{msg.text}</div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveChatMessage(index)}
-                      className="text-gray-400 hover:text-red-600 font-bold text-lg"
+                {episode.chatMessages.map((msg, index) => {
+                  const normalizedFrom = msg.from.trim().toLowerCase();
+                  const isSystem = normalizedFrom === '';
+                  const isMe = normalizedFrom === 'me';
+
+                  return (
+                    <div
+                      key={index}
+                      className={`p-3 rounded-lg flex flex-col gap-3 ${
+                        isSystem
+                          ? 'bg-amber-50 border border-amber-200'
+                          : isMe
+                            ? 'bg-blue-50 border border-blue-200'
+                            : 'bg-gray-50 border border-gray-200'
+                      }`}
                     >
-                      ×
-                    </button>
-                  </div>
-                ))}
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="text-xs font-semibold text-gray-600">From</div>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveChatMessage(index)}
+                        className="text-gray-400 hover:text-red-600 font-bold text-lg leading-none"
+                      >
+                        ×
+                      </button>
+                    </div>
+                    {episode.chatParticipants && episode.chatParticipants.length > 0 ? (
+                      <select
+                        value={msg.from}
+                        onChange={(e) =>
+                          handleUpdateChatMessage(index, { ...msg, from: e.target.value })
+                        }
+                        className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                      >
+                        <option value="">System</option>
+                        {!episode.chatParticipants.includes(msg.from) && (
+                          <option value={msg.from}>{msg.from}</option>
+                        )}
+                        {episode.chatParticipants.map((participant) => (
+                          <option key={participant} value={participant}>
+                            {participant}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        value={msg.from}
+                        onChange={(e) =>
+                          handleUpdateChatMessage(index, { ...msg, from: e.target.value })
+                        }
+                        className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                        placeholder="Sender (optional)"
+                      />
+                    )}
+                    <div className="text-xs font-semibold text-gray-600">Message</div>
+                    <textarea
+                      value={msg.text}
+                      onChange={(e) =>
+                        handleUpdateChatMessage(index, { ...msg, text: e.target.value })
+                      }
+                      rows={2}
+                      className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent resize-y"
+                      placeholder="Message text..."
+                    />
+                    <div className="text-xs font-semibold text-gray-600">Image URL (optional)</div>
+                    <input
+                      type="url"
+                      value={msg.imageUrl || ''}
+                      onChange={(e) =>
+                        handleUpdateChatMessage(index, { ...msg, imageUrl: e.target.value })
+                      }
+                      className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                      placeholder="https://example.com/image.jpg"
+                    />
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={(e) => handleUploadForMessage(index, e.target.files?.[0] || null)}
+                      className="text-sm text-gray-700"
+                    />
+                    {uploadingIndex === index ? (
+                      <div className="text-xs text-gray-500">Uploading image...</div>
+                    ) : null}
+                    {msg.imageUrl ? (
+                      <img
+                        src={msg.imageUrl}
+                        alt="Message attachment"
+                        className="h-32 rounded-lg object-cover border border-gray-200"
+                        onError={(e) => {
+                          e.currentTarget.src = '';
+                          e.currentTarget.alt = 'Invalid image URL';
+                        }}
+                      />
+                    ) : null}
+                    </div>
+                  );
+                })}
               </div>
 
               {/* Participants Section */}
@@ -327,6 +458,7 @@ export default function EditEpisodePage({
                     onChange={(e) => setChatInput({ ...chatInput, from: e.target.value })}
                     className="w-40 px-4 py-3 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-gray-900"
                   >
+                    <option value="">System</option>
                     {episode.chatParticipants.map((participant) => (
                       <option key={participant} value={participant}>
                         {participant}
@@ -357,6 +489,24 @@ export default function EditEpisodePage({
                 >
                   Add
                 </button>
+              </div>
+              <div>
+                <input
+                  type="url"
+                  value={chatInput.imageUrl}
+                  onChange={(e) => setChatInput({ ...chatInput, imageUrl: e.target.value })}
+                  className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-gray-900"
+                  placeholder="Image URL (optional)"
+                />
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={(e) => handleUploadForNewMessage(e.target.files?.[0] || null)}
+                  className="mt-2 text-sm text-gray-700"
+                />
+                {uploadingIndex === 'new' ? (
+                  <div className="text-xs text-gray-500 mt-1">Uploading image...</div>
+                ) : null}
               </div>
             </div>
           )}
